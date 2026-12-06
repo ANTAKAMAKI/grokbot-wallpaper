@@ -627,18 +627,16 @@ export function decidePanelConflict({ selfManaged, ownerManaged, selfPid, ownerP
 }
 function lockPaths(dir) {
   const lock = path.join(dir, 'watch.lock');
-  return { lock, pid: path.join(lock, 'pid'), ppid: path.join(lock, 'ppid'), token: path.join(lock, 'token'), managed: path.join(lock, 'managed') };
+  return { lock, pid: path.join(lock, 'pid'), token: path.join(lock, 'token') };
 }
 async function readLock(dir) {
   const files = lockPaths(dir);
   try {
-    const [pid, ppid, token, managed] = await Promise.all([
+    const [pid, token] = await Promise.all([
       fs.readFile(files.pid, 'utf8'),
-      fs.readFile(files.ppid, 'utf8'),
       fs.readFile(files.token, 'utf8'),
-      fs.readFile(files.managed, 'utf8').catch(() => ''),
     ]);
-    return { pid: Number(pid), ppid: Number(ppid), token: token.trim(), managed: managed.trim() === '1' };
+    return { pid: Number(pid), token: token.trim() };
   } catch (error) {
     if (error.code === 'ENOENT') return null;
     throw error;
@@ -655,9 +653,7 @@ async function claimLock(ctx) {
     await fs.mkdir(files.lock);
     const token = randomBytes(16).toString('hex');
     await fs.writeFile(files.pid, String(ctx.pid), { mode: 0o600 });
-    await fs.writeFile(files.ppid, String(ctx.ppid ?? 0), { mode: 0o600 });
     await fs.writeFile(files.token, token, { mode: 0o600 });
-    await fs.writeFile(files.managed, ctx.managed ? '1' : '0', { mode: 0o600 });
     return token;
   };
   try {
@@ -978,7 +974,6 @@ export async function ensureWatcher(deps) {
   }
   if (deps.spawned) return { ready: false, spawned: false, code: 'already-spawned' };
   deps.spawned = true;
-  deps.markSpawned?.();
   await deps.spawn();
   const ready = await waitReady();
   return { ready: Boolean(ready), spawned: true, code: ready ? null : 'panel-not-ready' };
@@ -1102,12 +1097,10 @@ export function overlay(config) {
   opacityBox.append(sliderLabel, slider, status);
   body.append(row, pick, opacityBox);
   panel.append(fab, body);
-  let pending = null;
   function note(text) { status.textContent = text || ''; }
   function queueSave(includeData) {
     const payload = { opacity: state.opacity, appearance: state.appearance };
     if (includeData) payload.data = state.data;
-    pending = payload;
     note('已更新');
     const bodyText = JSON.stringify(payload);
     try {
@@ -1138,7 +1131,6 @@ export function overlay(config) {
       state.data = data;
       paint();
       queueSave(true);
-      note('已更新');
     };
     reader.onerror = () => note('读取图片失败');
     reader.readAsDataURL(chosen);
@@ -1240,12 +1232,6 @@ export function overlay(config) {
       ensureDom();
       return { ok: true };
     },
-    takePending() {
-      if (!pending) return null;
-      const value = pending;
-      pending = null;
-      return value;
-    },
   };
   try {
     if (document.body && document.head) start(); else document.addEventListener('DOMContentLoaded', start, { once: true });
@@ -1257,7 +1243,7 @@ export function buildOverlayExpression(config) {
   return `(${overlay.toString()})(${JSON.stringify(config)})`;
 }
 export function buildEnsureExpression(config) {
-  return `(() => { const layer = document.getElementById('grokbot-wallpaper-layer'); const api = window.__grokbotWallpaperOverlay; if (layer && layer.isConnected && api && typeof api.ensure === 'function') { api.ensure(); return { ok: true, ensured: true }; } return (${overlay.toString()})(${JSON.stringify(config)}); })()`;
+  return `(() => { const layer = document.getElementById('grokbot-wallpaper-layer'); const api = window.__grokbotWallpaperOverlay; if (layer && layer.isConnected && api && typeof api.ensure === 'function') { api.ensure(); return { ok: true, ensured: true }; } return ${buildOverlayExpression(config)}; })()`;
 }
 export function buildUninstallExpression() {
   return '(() => { try { window.__grokbotWallpaperOverlay?.restore?.(); } catch (e) {} return { ok: true, restored: true }; })()';
@@ -1420,7 +1406,7 @@ export async function openDebugSession(version, hooks) {
           : buildEnsureExpression(config);
         const result = await cdp.call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, { sessionId });
         const failure = evaluationError(result);
-        if (!failure || present) outcomes.push({ ok: true, partial: Boolean(failure) });
+        if (!failure || present) outcomes.push({ ok: true });
         else if (failure.navigationRace) outcomes.push({ ok: true, pending: true });
         else outcomes.push({ ok: false, message: failure.message });
       } catch (error) {
@@ -1473,6 +1459,11 @@ async function writeJSON(file, value) {
   await fs.writeFile(`${file}.tmp`, JSON.stringify(value, null, 2), { mode: 0o600 });
   await fs.rename(`${file}.tmp`, file);
 }
+function imageSuffix(ext) {
+  const lower = String(ext || '').toLowerCase();
+  const name = lower.startsWith('.') ? lower : `.${lower}`;
+  return name === '.jpeg' ? '.jpg' : name;
+}
 function mimeOf(suffix) {
   return suffix === '.png' ? 'image/png' : suffix === '.webp' ? 'image/webp' : 'image/jpeg';
 }
@@ -1488,7 +1479,7 @@ export async function writeCurrent(dir, data, suffix, source) {
   const dest = path.join(dir, `current${suffix}`);
   await fs.writeFile(`${dest}.tmp`, data, { mode: 0o600 });
   await fs.rename(`${dest}.tmp`, dest);
-  return { image: dest, source, bytes: data, sha256: sha256(data), data: `data:${mimeOf(suffix)};base64,${data.toString('base64')}` };
+  return { image: dest, source, sha256: sha256(data), data: `data:${mimeOf(suffix)};base64,${data.toString('base64')}` };
 }
 export async function prepareFile(dir, file) {
   const source = path.resolve(file);
@@ -1497,7 +1488,7 @@ export async function prepareFile(dir, file) {
   const stat = await fs.stat(source);
   if (!stat.isFile()) throw new Error('图片路径必须是文件。');
   let data;
-  let suffix = ext === '.jpeg' ? '.jpg' : ext;
+  let suffix = imageSuffix(ext);
   if (stat.size > LIMIT) {
     try { await fs.access('/usr/bin/sips'); } catch { throw new Error('图片超过 4MB，且 sips 不可用；请先缩小图片。'); }
     const temp = await fs.mkdtemp(path.join(dir, 'convert-'));
@@ -1514,7 +1505,7 @@ export async function prepareDataUrl(dir, dataUrl) {
   const match = String(dataUrl).match(/^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=\s]+)$/);
   if (!match) throw new Error('仅支持 png/jpg/webp 图片。');
   const data = Buffer.from(match[2].replace(/\s/g, ''), 'base64');
-  const suffix = match[1] === 'png' ? '.png' : match[1] === 'webp' ? '.webp' : '.jpg';
+  const suffix = imageSuffix(match[1]);
   if (data.length > LIMIT) throw new Error('图片超过 4MB，请先缩小。');
   return writeCurrent(dir, data, suffix, path.join(dir, `current${suffix}`));
 }
@@ -1553,7 +1544,7 @@ async function loadConfig(ctx) {
   const key = `${last.image}\0${stat.size}\0${stat.mtimeMs}\0${last.opacity}\0${last.appearance}`;
   if (imageCache?.key === key) return imageCache.config;
   const bytes = await fs.readFile(last.image);
-  const suffix = path.extname(last.image).toLowerCase() === '.jpeg' ? '.jpg' : path.extname(last.image).toLowerCase();
+  const suffix = imageSuffix(path.extname(last.image));
   if (!validImage(bytes, suffix)) throw new Error('已保存的壁纸已损坏。');
   const config = {
     data: `data:${mimeOf(suffix)};base64,${bytes.toString('base64')}`,

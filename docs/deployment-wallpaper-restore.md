@@ -1,6 +1,6 @@
 # Deploy and roll back the wallpaper helper
 
-Follow-up after the 2026-11-25 deploy of SHA-256 `4cdd9419d6b41af202ac33b0d77eb0ace4d950cd0c5ea4036b9916e51c90f796` (84892 bytes). That build is not the one to install. It left `lastApplied` at 2026-11-25 10:45:57, recorded `inject-failed` and `debug-session-lost` while `127.0.0.1:19222` was still listening, and the launch monitor exited 1. The helper to review now is SHA-256 `408e992ed9b855dd47cd14e7edb69ec27ceefc970cea8013caaf9ab157cb705e` (91263 bytes).
+Follow-up after the 2026-11-25 deploy of SHA-256 `4cdd9419d6b41af202ac33b0d77eb0ace4d950cd0c5ea4036b9916e51c90f796` (84892 bytes). That build is not the one to install. It left `lastApplied` at 2026-11-25 10:45:57, recorded `inject-failed` and `debug-session-lost` while `127.0.0.1:19222` was still listening, and the launch monitor exited 1. The helper to review now is SHA-256 `a72c65cf092a8c6b3cafaeb7049a15689d47e8154798cdac43a7ddca00c71ba4` (90649 bytes). That build keeps the session reattach, launch-monitor, and painted-window apply behavior, and drops unused poll leftovers.
 
 This file is for the parent agent to use on the user's Mac **after review**. Nothing in this repository run deployed the helper, restarted Grok Bot, or checked the screen. Cloud tests still do not show the image on screen.
 
@@ -13,8 +13,8 @@ The cloud VM ran `node --test test/wallpaper.test.mjs` on Node v22.23.4 (Linux).
 | Git commit | `d002d73038b77a4db569de8186215f9d3eced8ce` | this branch |
 | Path in repo | `scripts/grokbot-wallpaper.mjs` | `scripts/grokbot-wallpaper.mjs` |
 | Installed path | `/Users/Admin1/Library/Application Support/grokbot-wallpaper/scripts/grokbot-wallpaper.mjs` | same path |
-| SHA-256 | `faeae1b99e4b1577c53b7b416c4937b1e64e38633237e8f8a640f293160288c9` | `408e992ed9b855dd47cd14e7edb69ec27ceefc970cea8013caaf9ab157cb705e` |
-| Size | 36197 bytes | 91263 bytes |
+| SHA-256 | `faeae1b99e4b1577c53b7b416c4937b1e64e38633237e8f8a640f293160288c9` | `a72c65cf092a8c6b3cafaeb7049a15689d47e8154798cdac43a7ddca00c71ba4` |
+| Size | 36197 bytes | 90649 bytes |
 
 Image to keep, unchanged:
 
@@ -43,17 +43,17 @@ DIR="$HOME/Library/Application Support/grokbot-wallpaper"
 HELPER="$DIR/scripts/grokbot-wallpaper.mjs"
 IMAGE="$DIR/selected-wallpaper.png"
 PLIST="$HOME/Library/LaunchAgents/com.kingao.grokbot-wallpaper.plist"
-NEW="/path/to/reviewed/grokbot-wallpaper.mjs"   # the file whose SHA-256 is 408e992e...
+NEW="/path/to/reviewed/grokbot-wallpaper.mjs"   # the file whose SHA-256 is a72c65cf...
 
 shasum -a 256 "$HELPER" "$IMAGE"
 # installed helper is currently 4cdd9419d6b41af202ac33b0d77eb0ace4d950cd0c5ea4036b9916e51c90f796
 # image must be 0c1591687739b76dba495df86e15e50b46168187d4ebdc8b3c5ffc37be77f0d3
 
 cp -p "$HELPER" "$DIR/scripts/grokbot-wallpaper.mjs.bak-4cdd9419"
-cp -p "$PLIST" "$DIR/com.kingao.grokbot-wallpaper.plist.bak-before-408e992e" 2>/dev/null || true
+cp -p "$PLIST" "$DIR/com.kingao.grokbot-wallpaper.plist.bak-before-a72c65cf" 2>/dev/null || true
 cp "$NEW" "$HELPER"
 shasum -a 256 "$HELPER"
-# must be 408e992ed9b855dd47cd14e7edb69ec27ceefc970cea8013caaf9ab157cb705e
+# must be a72c65cf092a8c6b3cafaeb7049a15689d47e8154798cdac43a7ddca00c71ba4
 
 # Read-only process check. Do not signal anything in this block.
 ps -axww -o pid=,command= | grep -F 'grokbot-wallpaper' | grep -v grep

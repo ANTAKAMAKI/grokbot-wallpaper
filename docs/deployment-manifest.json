@@ -1,7 +1,7 @@
 {
   "artifact": "scripts/grokbot-wallpaper.mjs",
-  "sha256": "408e992ed9b855dd47cd14e7edb69ec27ceefc970cea8013caaf9ab157cb705e",
-  "bytes": 91263,
+  "sha256": "a72c65cf092a8c6b3cafaeb7049a15689d47e8154798cdac43a7ddca00c71ba4",
+  "bytes": 90649,
   "deployedFailure": {
     "sha256": "4cdd9419d6b41af202ac33b0d77eb0ace4d950cd0c5ea4036b9916e51c90f796",
     "bytes": 84892
