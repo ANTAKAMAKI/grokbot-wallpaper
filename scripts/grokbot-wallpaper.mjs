@@ -23,6 +23,7 @@ export const RELAUNCH_FAILURE_CAP = 3;
 export const RELAUNCH_FAILURE_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const STORM_WINDOW_MS = 60_000;
 export const STORM_START_CAP = 3;
+export const SESSION_CLOSE_CAP = 3;
 const LIMIT = 4 * 1024 * 1024;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -221,12 +222,14 @@ export function launchMonitorSource() {
 ObjC.import('Cocoa');
 ObjC.import('Foundation');
 function emit(obj) {
-  var line = JSON.stringify(obj) + '\\n';
-  var ns = $.NSString.alloc.initWithUTF8String(line);
-  var data = ns.dataUsingEncoding($.NSUTF8StringEncoding);
-  var out = $.NSFileHandle.fileHandleWithStandardOutput;
-  out.writeData(data);
-  out.synchronizeFile;
+  try {
+    var line = JSON.stringify(obj) + '\\n';
+    var ns = $.NSString.alloc.initWithUTF8String(line);
+    var data = ns.dataUsingEncoding($.NSUTF8StringEncoding);
+    var out = $.NSFileHandle.fileHandleWithStandardOutput;
+    out.writeData(data);
+    out.synchronizeFile;
+  } catch (writeError) {}
 }
 function text(value) {
   if (value === null || value === undefined) return '';
@@ -235,40 +238,49 @@ function text(value) {
   return '';
 }
 function emitApp(kind, note) {
-  var app = note.userInfo.objectForKey($.NSWorkspaceApplicationKey);
-  var appPath = text(app.bundleURL.path);
-  var name = text(app.localizedName);
-  if (name !== 'Grok Bot' && appPath.indexOf('/Grok Bot.app') < 0) return;
-  emit({
-    type: kind,
-    name: name,
-    bundleId: text(app.bundleIdentifier),
-    path: appPath,
-    pid: Number(app.processIdentifier)
-  });
-}
-ObjC.registerSubclass({
-  name: 'GrokbotWallpaperLaunchObserver',
-  superClassName: 'NSObject',
-  methods: {
-    'launched:': { types: ['void', ['id']], implementation: function (note) { emitApp('launch', note); } },
-    'terminated:': { types: ['void', ['id']], implementation: function (note) { emitApp('terminate', note); } }
+  try {
+    var info = note.userInfo;
+    if (!info) return;
+    var app = info.objectForKey($.NSWorkspaceApplicationKey);
+    if (!app) return;
+    var appPath = text(app.bundleURL.path);
+    var name = text(app.localizedName);
+    if (name !== 'Grok Bot' && appPath.indexOf('/Grok Bot.app') < 0) return;
+    emit({ type: kind, name: name, bundleId: text(app.bundleIdentifier), path: appPath, pid: Number(app.processIdentifier) });
+  } catch (eventError) {
+    emit({ type: 'monitor-error', message: String(eventError) });
   }
-});
-var observer = $.GrokbotWallpaperLaunchObserver.alloc.init;
-globalThis.__grokbotWallpaperObserver = observer;
-var center = $.NSWorkspace.sharedWorkspace.notificationCenter;
-center.addObserverSelectorNameObject(observer, 'launched:', $.NSWorkspaceDidLaunchApplicationNotification, null);
-center.addObserverSelectorNameObject(observer, 'terminated:', $.NSWorkspaceDidTerminateApplicationNotification, null);
-emit({ type: 'ready' });
-$.NSRunLoop.mainRunLoop.runUntilDate($.NSDate.distantFuture);
+}
+function launched_(note) { emitApp('launch', note); }
+function terminated_(note) { emitApp('terminate', note); }
+try {
+  ObjC.registerSubclass({
+    name: 'GrokbotWallpaperLaunchObserver',
+    superClassName: 'NSObject',
+    superclass: 'NSObject',
+    methods: {
+      'launched:': { types: ['void', ['id']], implementation: launched_ },
+      'terminated:': { types: ['void', ['id']], implementation: terminated_ }
+    }
+  });
+  var observer = $.GrokbotWallpaperLaunchObserver.alloc.init;
+  var center = $.NSWorkspace.sharedWorkspace.notificationCenter;
+  var nilObject = $();
+  center.addObserverSelectorNameObject(observer, 'launched:', $.NSWorkspaceDidLaunchApplicationNotification, nilObject);
+  center.addObserverSelectorNameObject(observer, 'terminated:', $.NSWorkspaceDidTerminateApplicationNotification, nilObject);
+  emit({ type: 'ready' });
+  $.CFRunLoopRun();
+} catch (startupError) {
+  emit({ type: 'monitor-error', message: String(startupError) });
+  throw startupError;
+}
 `;
 }
 export function startLaunchMonitor({ spawnImpl = spawn, onEvent, onExit }) {
   const child = spawnImpl('/usr/bin/osascript', ['-l', 'JavaScript', '-'], { stdio: ['pipe', 'pipe', 'pipe'] });
   let buffer = '';
-  child.stdout.setEncoding?.('utf8');
-  child.stdout.on('data', chunk => {
+  let stderr = '';
+  const take = chunk => {
     buffer += chunk;
     const lines = buffer.split('\n');
     buffer = lines.pop() ?? '';
@@ -276,8 +288,12 @@ export function startLaunchMonitor({ spawnImpl = spawn, onEvent, onExit }) {
       const event = parseMonitorLine(line);
       if (event) onEvent(event);
     }
-  });
-  child.on('exit', code => onExit?.(code ?? null));
+  };
+  child.stdout.setEncoding?.('utf8');
+  child.stdout.on('data', take);
+  child.stderr?.setEncoding?.('utf8');
+  child.stderr?.on('data', chunk => { stderr = `${stderr}${chunk}`.slice(-500); });
+  child.on('exit', code => onExit?.(code ?? null, { stderr }));
   child.stdin.end(launchMonitorSource());
   return { stop() { try { child.kill(); } catch { /* monitor already gone */ } }, child };
 }
@@ -285,15 +301,22 @@ export function runLaunchMonitor({ start = startLaunchMonitor, onEvent, onGiveUp
   let failures = 0;
   let current = null;
   let stopped = false;
+  let monitorError = '';
   function arm() {
     if (stopped) return;
     current = start({
-      onEvent,
-      onExit: code => {
+      onEvent: event => {
+        if (event?.type === 'monitor-error') {
+          monitorError = String(event.message || '').slice(0, 400);
+          return;
+        }
+        onEvent?.(event);
+      },
+      onExit: (code, detail) => {
         if (stopped) return;
         failures += 1;
         if (failures > 1) {
-          onGiveUp?.(code);
+          onGiveUp?.({ code, stderr: String(detail?.stderr || '').slice(0, 500), message: monitorError });
           return;
         }
         queueMicrotask(arm);
@@ -383,7 +406,8 @@ export function createWatchController(deps) {
   let chain = Promise.resolve();
   let sessionActive = false;
   let currentBrowser = null;
-  let reconnects = 0;
+  let closeFailures = 0;
+  let ignoreCloses = 0;
   let batch = [];
   let scheduled = false;
   let pendingNav = Promise.resolve();
@@ -505,31 +529,36 @@ export function createWatchController(deps) {
       });
     },
     onLaunchEvent(event) {
-      reconnects = 0;
+      closeFailures = 0;
       return exclusive(() => handleProcess('launch', event?.pid ?? null));
     },
     onTerminate() {
       return exclusive(async () => {
         sessionActive = false;
         currentBrowser = null;
-        reconnects = 0;
-        if (deps.detach) await deps.detach();
+        closeFailures = 0;
+        const closed = deps.detach ? await deps.detach() : false;
+        if (closed) ignoreCloses += 1;
         return { action: 'detached' };
       });
     },
     onSessionClose() {
       return exclusive(async () => {
+        if (ignoreCloses > 0) {
+          ignoreCloses -= 1;
+          return { action: 'ignored' };
+        }
         sessionActive = false;
         currentBrowser = null;
-        if (reconnects >= 1) {
-          await diagnose({ code: 'debug-session-lost' });
+        closeFailures += 1;
+        if (closeFailures > SESSION_CLOSE_CAP) {
+          await diagnose({ code: 'debug-session-lost', message: '调试连接连续断开，已停止重连。调试端口仍可能在听，但这个助手不再使用它，直到下一次真正的应用打开或退出。' });
           return { action: 'stopped', code: 'debug-session-lost' };
         }
-        reconnects += 1;
         const version = await deps.probe();
         if (version && isAllowedDebugUrl(version.webSocketDebuggerUrl, deps.debugPort ?? DEBUG_PORT)) {
-          await attachIfNeeded(version);
-          return { action: 'reconnected' };
+          const ok = await attachIfNeeded(version);
+          return ok ? { action: 'reconnected' } : { action: 'failed', code: 'inject-failed' };
         }
         const procs = await deps.listProcesses();
         const main = procs.find(proc => deps.isMain(proc.command));
@@ -540,7 +569,9 @@ export function createWatchController(deps) {
         }
         const last = await readLastSafe();
         if (!eligible(last)) return { action: 'inactive' };
-        return attemptRelaunch({ id: `disconnect:${main.pid}`, pid: main.pid, kind: 'disconnect' });
+        const relaunched = await attemptRelaunch({ id: `disconnect:${main.pid}`, pid: main.pid, kind: 'disconnect' });
+        if (relaunched.action === 'relaunched') closeFailures = 0;
+        return relaunched;
       });
     },
     onNavigation(info) {
@@ -555,6 +586,7 @@ export function createWatchController(deps) {
           if (!sessionActive) return { action: 'no-session' };
           try {
             await deps.ensureOverlay(last);
+            closeFailures = 0;
             return { action: 'ensured', info: last };
           } catch (error) {
             await diagnose({ code: 'inject-failed', message: error.message });
@@ -1126,27 +1158,31 @@ export function overlay(config) {
     return Boolean(layer.isConnected && panel.isConnected && style.isConnected);
   }
   function scan() {
-    if (stopped || !document.body || !document.documentElement) return;
-    set(document.documentElement, 'background-color', 'transparent');
-    set(document.documentElement, 'background-image', 'none');
-    set(document.documentElement, 'color-scheme', state.appearance);
-    set(document.body, 'background-color', 'transparent');
-    set(document.body, 'background-image', 'none');
-    set(document.body, 'isolation', 'isolate');
-    const area = innerWidth * innerHeight;
-    for (const el of document.body.querySelectorAll('*')) {
-      if (skip(el)) continue;
-      const rect = el.getBoundingClientRect();
-      if (rect.width < innerWidth * 0.22 || rect.height < innerHeight * 0.45 || rect.width * rect.height < area * 0.16 || rect.bottom <= 0 || rect.right <= 0 || rect.top >= innerHeight || rect.left >= innerWidth) continue;
-      const css = getComputedStyle(el);
-      if (css.visibility !== 'visible' || Number(css.opacity) < 0.85 || css.backgroundImage !== 'none') continue;
-      if (changes.get(el)?.has('background-color')) continue;
-      const rgb = css.backgroundColor.match(/^rgba?\(([^)]+)\)$/);
-      if (!rgb) continue;
-      const parts = rgb[1].split(/[,\s/]+/).filter(Boolean).map(Number);
-      if ((parts[3] ?? 1) < 0.85) continue;
-      set(el, 'background-color', `color-mix(in srgb, ${css.backgroundColor} 28%, transparent)`);
-    }
+    try {
+      if (stopped || !document.body || !document.documentElement) return;
+      set(document.documentElement, 'background-color', 'transparent');
+      set(document.documentElement, 'background-image', 'none');
+      set(document.documentElement, 'color-scheme', state.appearance);
+      set(document.body, 'background-color', 'transparent');
+      set(document.body, 'background-image', 'none');
+      set(document.body, 'isolation', 'isolate');
+      const area = innerWidth * innerHeight;
+      for (const el of document.body.querySelectorAll('*')) {
+        try {
+          if (skip(el)) continue;
+          const rect = el.getBoundingClientRect();
+          if (rect.width < innerWidth * 0.22 || rect.height < innerHeight * 0.45 || rect.width * rect.height < area * 0.16 || rect.bottom <= 0 || rect.right <= 0 || rect.top >= innerHeight || rect.left >= innerWidth) continue;
+          const css = getComputedStyle(el);
+          if (css.visibility !== 'visible' || Number(css.opacity) < 0.85 || css.backgroundImage !== 'none') continue;
+          if (changes.get(el)?.has('background-color')) continue;
+          const rgb = css.backgroundColor.match(/^rgba?\(([^)]+)\)$/);
+          if (!rgb) continue;
+          const parts = rgb[1].split(/[,\s/]+/).filter(Boolean).map(Number);
+          if ((parts[3] ?? 1) < 0.85) continue;
+          set(el, 'background-color', `color-mix(in srgb, ${css.backgroundColor} 28%, transparent)`);
+        } catch { /* one node cannot reject the overlay */ }
+      }
+    } catch { /* background adjustment is best effort after the layer is mounted */ }
   }
   function arm() {
     if (!observer || !document.documentElement) return;
@@ -1211,7 +1247,9 @@ export function overlay(config) {
       return value;
     },
   };
-  if (document.body && document.head) start(); else document.addEventListener('DOMContentLoaded', start, { once: true });
+  try {
+    if (document.body && document.head) start(); else document.addEventListener('DOMContentLoaded', start, { once: true });
+  } catch { /* the layer may already be attached */ }
   return { ok: true };
 }
 
@@ -1229,6 +1267,50 @@ export function buildPresenceExpression() {
 }
 export function buildLiveUpdateExpression(patch) {
   return `(() => { const api = window.__grokbotWallpaperOverlay; if (!api || !api.update) return { ok: false }; return api.update(${JSON.stringify(patch)}); })()`;
+}
+export function isNavigationRace(message) {
+  return /context was destroyed|execution context|cannot find context|inspected target navigated|session with given id not found|target closed/i.test(String(message || ''));
+}
+export function evaluationError(result) {
+  if (!result || result.exceptionDetails) {
+    const details = result?.exceptionDetails;
+    const description = details?.exception?.description || details?.text || details?.exception?.value || '';
+    const message = String(description || '壁纸脚本没有返回成功').replace(/\s+/g, ' ').slice(0, 240);
+    return { message, navigationRace: isNavigationRace(message) };
+  }
+  if (result.result?.value?.ok === true) return null;
+  return { message: '壁纸脚本没有返回成功', navigationRace: false };
+}
+export function summarizeInject(results) {
+  const succeeded = results.filter(item => item.ok);
+  const failures = results.filter(item => !item.ok);
+  if (!succeeded.length) {
+    const error = new Error(`壁纸脚本执行失败：${failures.map(item => item.message).filter(Boolean).join('；') || '没有成功的窗口'}`);
+    error.code = 'inject-failed';
+    error.failures = failures;
+    throw error;
+  }
+  return { ok: true, succeeded: succeeded.length, failures };
+}
+export async function resolveTargetEvaluation({ evaluate, presence, waitForLoad }) {
+  let result;
+  try {
+    result = await evaluate();
+  } catch (error) {
+    const message = error.protocolMessage || error.message;
+    if (!isNavigationRace(message)) throw error;
+    result = { exceptionDetails: { text: message } };
+  }
+  const failure = evaluationError(result);
+  if (!failure) return { ok: true };
+  if (presence && await presence()) return { ok: true, partial: true, message: failure.message };
+  if (failure.navigationRace && waitForLoad) {
+    await waitForLoad();
+    if (presence && await presence()) return { ok: true, recovered: true, message: failure.message };
+  }
+  const error = new Error(failure.message);
+  error.code = 'inject-failed';
+  throw error;
 }
 export function routeDebugEvent(msg, hooks) {
   if (!msg || typeof msg.method !== 'string') return null;
@@ -1328,18 +1410,29 @@ export async function openDebugSession(version, hooks) {
       return { ok: true, restored: true };
     }
     if (!ids.length) return { ok: true, skipped: true };
+    const outcomes = [];
     for (const sessionId of ids) {
-      const probe = await cdp.call('Runtime.evaluate', { expression: buildPresenceExpression(), returnByValue: true }, { sessionId });
-      const present = probe.result?.value?.present === true && !probe.exceptionDetails;
-      const expression = present
-        ? buildLiveUpdateExpression({ opacity: config.opacity, appearance: config.appearance })
-        : buildEnsureExpression(config);
-      const result = await cdp.call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, { sessionId });
-      if (result.exceptionDetails || result.result?.value?.ok !== true) {
-        throw new Error('壁纸脚本执行失败，可能仅部分窗口已更新；可运行 restore。');
+      try {
+        const probe = await cdp.call('Runtime.evaluate', { expression: buildPresenceExpression(), returnByValue: true }, { sessionId });
+        const present = probe.result?.value?.present === true && !probe.exceptionDetails;
+        const expression = present
+          ? buildLiveUpdateExpression({ opacity: config.opacity, appearance: config.appearance })
+          : buildEnsureExpression(config);
+        const result = await cdp.call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, { sessionId });
+        const failure = evaluationError(result);
+        if (!failure || present) outcomes.push({ ok: true, partial: Boolean(failure) });
+        else if (failure.navigationRace) outcomes.push({ ok: true, pending: true });
+        else outcomes.push({ ok: false, message: failure.message });
+      } catch (error) {
+        const message = error.protocolMessage || error.message;
+        if (isNavigationRace(message)) outcomes.push({ ok: true, pending: true });
+        else outcomes.push({ ok: false, message });
       }
     }
-    return { ok: true };
+    if (outcomes.some(item => item.ok)) return { ok: true, failures: outcomes.filter(item => !item.ok) };
+    const error = new Error(outcomes.map(item => item.message).filter(Boolean).join('；') || '壁纸脚本执行失败');
+    error.code = 'inject-failed';
+    throw error;
   }
   async function onAttach({ sessionId, info }) {
     if (!sessionId || sessions.has(sessionId)) return;
@@ -1502,6 +1595,7 @@ export async function injectOnce(ctx, version, config) {
     throw error;
   }
   const targets = await listTargets(ctx.debugPort ?? DEBUG_PORT);
+  const outcomes = [];
   const registryPath = path.join(ctx.dir, 'scripts.json');
   const old = await readJSON(registryPath, { browser: null, entries: [] });
   const registry = old.browser === version.webSocketDebuggerUrl ? old : { browser: version.webSocketDebuggerUrl, entries: [] };
@@ -1535,11 +1629,37 @@ export async function injectOnce(ctx, version, config) {
         registry.entries.push({ target: target.id, identifier: added.identifier });
         await writeJSON(registryPath, registry);
       }
-      const expression = config ? buildEnsureExpression(config) : buildUninstallExpression();
-      const result = await cdp.call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
-      if (result.exceptionDetails || result.result?.value?.ok !== true) throw new Error('壁纸脚本执行失败，可能仅部分窗口已更新；可运行 restore。');
+      if (!config) {
+        const removed = await cdp.call('Runtime.evaluate', { expression: buildUninstallExpression(), returnByValue: true, awaitPromise: true });
+        const failure = evaluationError(removed);
+        if (failure) throw Object.assign(new Error(failure.message), { code: 'inject-failed' });
+        outcomes.push({ ok: true, id: target.id });
+      } else {
+        await resolveTargetEvaluation({
+          evaluate: () => cdp.call('Runtime.evaluate', { expression: buildEnsureExpression(config), returnByValue: true, awaitPromise: true }),
+          presence: async () => {
+            const probe = await cdp.call('Runtime.evaluate', { expression: buildPresenceExpression(), returnByValue: true });
+            return probe?.result?.value?.present === true && !probe.exceptionDetails;
+          },
+          waitForLoad: () => new Promise(resolve => {
+            const timer = setTimeout(() => { stop(); resolve(false); }, 8000);
+            const stop = cdp.onEvent(msg => {
+              const mainFrame = msg.method === 'Page.frameNavigated' && !msg.params?.frame?.parentId;
+              if (msg.method === 'Page.loadEventFired' || mainFrame) {
+                clearTimeout(timer);
+                stop();
+                resolve(true);
+              }
+            });
+          }),
+        });
+        outcomes.push({ ok: true, id: target.id });
+      }
+    } catch (error) {
+      outcomes.push({ ok: false, id: target.id, message: error.message });
     } finally { cdp.close(); }
   }
+  return summarizeInject(outcomes);
 }
 
 export async function applyWallpaper(deps, { file, opacity = 0.9, appearance = 'dark', confirmed = false } = {}) {
@@ -1553,15 +1673,20 @@ export async function applyWallpaper(deps, { file, opacity = 0.9, appearance = '
     catch (error) { return { code: 1, error: error.code || error.message }; }
   }
   if (!isAllowedDebugUrl(current.webSocketDebuggerUrl, deps.debugPort ?? DEBUG_PORT)) return { code: 1, error: 'debug-unsafe' };
-  const autostart = await deps.installAutostart();
-  const watcher = await deps.ensureWatcher();
   const config = {
     data: prepared.data,
     opacity: clampOpacity(opacity),
     appearance: appearance === 'light' ? 'light' : 'dark',
     panel: `http://${LOOPBACK}:${deps.panelPort ?? PANEL_PORT}`,
   };
-  await deps.inject(current, config);
+  let injected;
+  try {
+    injected = await deps.inject(current, config);
+  } catch (error) {
+    const autostart = await deps.installAutostart().catch(err => ({ ok: false, action: 'bootstrap-failed', error: err.message }));
+    const watcher = await deps.ensureWatcher().catch(() => ({ ready: false, spawned: false }));
+    return { code: 1, error: error.code || error.message, message: error.message, autostart, watcher };
+  }
   const record = {
     image: prepared.image,
     source: prepared.source,
@@ -1572,7 +1697,9 @@ export async function applyWallpaper(deps, { file, opacity = 0.9, appearance = '
     restored: false,
   };
   await deps.writeLast(record);
-  return { code: 0, image: prepared.image, record, autostart, watcher };
+  const autostart = await deps.installAutostart();
+  const watcher = await deps.ensureWatcher();
+  return { code: 0, image: prepared.image, record, autostart, watcher, warnings: injected?.failures || [] };
 }
 
 function dataDir() {
@@ -1727,7 +1854,13 @@ export async function runWatch(ctx, hooks = {}) {
       rememberScript: entry => rememberScript(ctx.dir, entry),
       log: message => console.error(message),
     }),
-    detach: async () => { session?.close(); session = null; },
+    detach: async () => {
+      if (!session) return false;
+      const current = session;
+      session = null;
+      current.close();
+      return true;
+    },
     ensureOverlay: async info => (session ? session.ensure(info) : { ok: true, skipped: true }),
     uninstall: () => session?.uninstall?.() ?? Promise.resolve(),
     diagnose: async entry => {
@@ -1753,8 +1886,10 @@ export async function runWatch(ctx, hooks = {}) {
       const action = event.type === 'terminate' ? wired.onTerminate() : wired.onLaunchEvent(event);
       Promise.resolve(action).catch(error => console.error(error.message));
     },
-    onGiveUp: code => {
-      const entry = { code: 'launch-monitor-down', message: `启动监听已退出（${code}）。已停止重试，没有改用轮询。` };
+    onGiveUp: detail => {
+      const code = detail && typeof detail === 'object' ? detail.code : detail;
+      const extra = detail && typeof detail === 'object' ? [detail.message, detail.stderr].filter(Boolean).join(' ') : '';
+      const entry = { code: 'launch-monitor-down', message: `启动监听已退出（${code ?? ''}）。已停止重试，没有改用轮询。${extra ? ` ${extra}` : ''}`.trim() };
       console.error(entry.message);
       void writeDiagnostic(ctx.dir, entry);
     },

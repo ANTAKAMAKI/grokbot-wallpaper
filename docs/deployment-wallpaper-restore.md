@@ -1,6 +1,8 @@
 # Deploy and roll back the wallpaper helper
 
-This file is for the parent agent to use on the user's Mac **after review**. Nothing in this repository run deployed the helper, restarted Grok Bot, or checked the screen.
+Follow-up after the 2026-11-25 deploy of SHA-256 `4cdd9419d6b41af202ac33b0d77eb0ace4d950cd0c5ea4036b9916e51c90f796` (84892 bytes). That build is not the one to install. It left `lastApplied` at 2026-11-25 10:45:57, recorded `inject-failed` and `debug-session-lost` while `127.0.0.1:19222` was still listening, and the launch monitor exited 1. The helper to review now is SHA-256 `408e992ed9b855dd47cd14e7edb69ec27ceefc970cea8013caaf9ab157cb705e` (91263 bytes).
+
+This file is for the parent agent to use on the user's Mac **after review**. Nothing in this repository run deployed the helper, restarted Grok Bot, or checked the screen. Cloud tests still do not show the image on screen.
 
 The cloud VM ran `node --test test/wallpaper.test.mjs` on Node v22.23.4 (Linux). That is not macOS, not Grok Bot, and not a visual check. The user's runtime is Node v26.13.1 at `/Users/Admin1/.local/node-v26.13.1-darwin-arm64/bin/node`, which satisfies the helper's Node 22+ requirement. Do not install another Node, Python, or developer tools.
 
@@ -11,8 +13,8 @@ The cloud VM ran `node --test test/wallpaper.test.mjs` on Node v22.23.4 (Linux).
 | Git commit | `d002d73038b77a4db569de8186215f9d3eced8ce` | this branch |
 | Path in repo | `scripts/grokbot-wallpaper.mjs` | `scripts/grokbot-wallpaper.mjs` |
 | Installed path | `/Users/Admin1/Library/Application Support/grokbot-wallpaper/scripts/grokbot-wallpaper.mjs` | same path |
-| SHA-256 | `faeae1b99e4b1577c53b7b416c4937b1e64e38633237e8f8a640f293160288c9` | `4cdd9419d6b41af202ac33b0d77eb0ace4d950cd0c5ea4036b9916e51c90f796` |
-| Size | 36197 bytes | 84892 bytes |
+| SHA-256 | `faeae1b99e4b1577c53b7b416c4937b1e64e38633237e8f8a640f293160288c9` | `408e992ed9b855dd47cd14e7edb69ec27ceefc970cea8013caaf9ab157cb705e` |
+| Size | 36197 bytes | 91263 bytes |
 
 Image to keep, unchanged:
 
@@ -41,17 +43,17 @@ DIR="$HOME/Library/Application Support/grokbot-wallpaper"
 HELPER="$DIR/scripts/grokbot-wallpaper.mjs"
 IMAGE="$DIR/selected-wallpaper.png"
 PLIST="$HOME/Library/LaunchAgents/com.kingao.grokbot-wallpaper.plist"
-NEW="/path/to/reviewed/grokbot-wallpaper.mjs"   # the file whose SHA-256 is 4cdd9419...
+NEW="/path/to/reviewed/grokbot-wallpaper.mjs"   # the file whose SHA-256 is 408e992e...
 
 shasum -a 256 "$HELPER" "$IMAGE"
-# helper must still be faeae1b99e4b1577c53b7b416c4937b1e64e38633237e8f8a640f293160288c9
+# installed helper is currently 4cdd9419d6b41af202ac33b0d77eb0ace4d950cd0c5ea4036b9916e51c90f796
 # image must be 0c1591687739b76dba495df86e15e50b46168187d4ebdc8b3c5ffc37be77f0d3
 
-cp -p "$HELPER" "$DIR/scripts/grokbot-wallpaper.mjs.bak-d002d730"
-cp -p "$PLIST" "$DIR/com.kingao.grokbot-wallpaper.plist.bak" 2>/dev/null || true
+cp -p "$HELPER" "$DIR/scripts/grokbot-wallpaper.mjs.bak-4cdd9419"
+cp -p "$PLIST" "$DIR/com.kingao.grokbot-wallpaper.plist.bak-before-408e992e" 2>/dev/null || true
 cp "$NEW" "$HELPER"
 shasum -a 256 "$HELPER"
-# must be 4cdd9419d6b41af202ac33b0d77eb0ace4d950cd0c5ea4036b9916e51c90f796
+# must be 408e992ed9b855dd47cd14e7edb69ec27ceefc970cea8013caaf9ab157cb705e
 
 # Read-only process check. Do not signal anything in this block.
 ps -axww -o pid=,command= | grep -F 'grokbot-wallpaper' | grep -v grep
@@ -104,21 +106,21 @@ On the Mac, with the original PNG:
 
 ## Rollback
 
+Stop the LaunchAgent first. Restoring `bak-4cdd9419` returns the build that failed on 2026-11-25. Restoring the earlier backup `deployment-backup-20261125-170915` returns the pre-patch helper (`faeae1b9…`, 36197 bytes).
+
 ```bash
-NODE="/Users/Admin1/.local/node-v26.13.1-darwin-arm64/bin/node"
 DIR="$HOME/Library/Application Support/grokbot-wallpaper"
 HELPER="$DIR/scripts/grokbot-wallpaper.mjs"
 UID_NUM="$(id -u)"
 
 launchctl bootout "gui/$UID_NUM/com.kingao.grokbot-wallpaper" || true
-cp "$DIR/scripts/grokbot-wallpaper.mjs.bak-d002d730" "$HELPER"
+# Full rollback to the helper from before either patch:
+cp "$DIR/deployment-backup-20261125-170915/grokbot-wallpaper.mjs" "$HELPER"
 shasum -a 256 "$HELPER"
 # must be faeae1b99e4b1577c53b7b416c4937b1e64e38633237e8f8a640f293160288c9
-
-if [ -f "$DIR/com.kingao.grokbot-wallpaper.plist.bak" ]; then
-  cp "$DIR/com.kingao.grokbot-wallpaper.plist.bak" "$HOME/Library/LaunchAgents/com.kingao.grokbot-wallpaper.plist"
-fi
 ```
+
+If that backup path differs, use the copy whose hash matches the line above. Do not boot the failed `4cdd9419` file back in and call it the fix.
 
 Restoring the old file brings back the old behavior, including the polling loop and the missing panel handover. Do not claim that rollback preserves the fix. Leave Grok Bot running unless the user approves a quit. The in-memory overlay disappears only when that process quits or `restore` runs against the debug port.
 

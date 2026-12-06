@@ -12,6 +12,7 @@ import {
   LOOPBACK,
   PROTOCOL,
   RELAUNCH_COOLDOWN_MS,
+  SESSION_CLOSE_CAP,
   WATCH_MODE,
   acquireSingleWatcher,
   applyWallpaper,
@@ -27,6 +28,10 @@ import {
   decidePanelConflict,
   emptyGuard,
   ensureWatcher,
+  evaluationError,
+  isNavigationRace,
+  resolveTargetEvaluation,
+  summarizeInject,
   hasExactFlag,
   installAutostart,
   isAllowedDebugUrl,
@@ -100,7 +105,7 @@ function controllerFixture(options = {}) {
       return options.relaunch ? options.relaunch(state) : { ok: false, code: 'quit-refused', pid: state.procs[0]?.pid ?? null };
     },
     attach: async () => { calls.push('attach'); },
-    detach: async () => { calls.push('detach'); },
+    detach: async () => { calls.push('detach'); return true; },
     ensureOverlay: async info => { calls.push(['ensure', info?.reason]); },
     uninstall: async () => { calls.push('uninstall'); },
     diagnose: async entry => { diagnostics.push(entry); },
@@ -244,20 +249,40 @@ test('reload, back navigation, and a new target share one ensure', async () => {
   assert.equal(relaunchCount(fix.calls), 0);
 });
 
-test('debug session loss reconnects once and then stops', async () => {
+test('a closed debug socket reconnects while the loopback port stays up', async () => {
   const fix = controllerFixture({ relaunch: () => ({ ok: true, version: VERSION, pid: 70 }) });
   fix.state.procs = [{ pid: 70, command: PLAIN_COMMAND }];
   const first = await fix.controller.onSessionClose();
   const second = await fix.controller.onSessionClose();
   assert.equal(first.action, 'relaunched');
-  assert.equal(second.code, 'debug-session-lost');
+  assert.equal(second.action, 'skipped');
   assert.equal(relaunchCount(fix.calls), 1);
-  const reconnect = controllerFixture();
-  reconnect.state.probeValue = VERSION;
-  assert.equal((await reconnect.controller.onSessionClose()).action, 'reconnected');
-  assert.equal((await reconnect.controller.onSessionClose()).code, 'debug-session-lost');
-  assert.equal(relaunchCount(reconnect.calls), 0);
-  assert.equal(reconnect.calls.filter(call => call === 'attach').length, 1);
+  assert.equal(fix.diagnostics.some(entry => entry.code === 'debug-session-lost'), false);
+
+  const live = controllerFixture();
+  live.state.probeValue = VERSION;
+  live.controller.noteAttached(VERSION.webSocketDebuggerUrl);
+  for (let index = 0; index < SESSION_CLOSE_CAP; index += 1) {
+    assert.equal((await live.controller.onSessionClose()).action, 'reconnected');
+  }
+  const pending = live.controller.onNavigation({ reason: 'load', sessionId: 'main' });
+  await pending;
+  assert.equal((await live.controller.onSessionClose()).action, 'reconnected');
+  assert.equal(live.diagnostics.some(entry => entry.code === 'debug-session-lost'), false);
+
+  const capped = controllerFixture();
+  capped.state.probeValue = VERSION;
+  for (let index = 0; index < SESSION_CLOSE_CAP; index += 1) {
+    assert.equal((await capped.controller.onSessionClose()).action, 'reconnected');
+  }
+  assert.equal((await capped.controller.onSessionClose()).code, 'debug-session-lost');
+
+  const owned = controllerFixture();
+  owned.state.probeValue = VERSION;
+  owned.controller.noteAttached(VERSION.webSocketDebuggerUrl);
+  assert.equal((await owned.controller.onTerminate()).action, 'detached');
+  assert.equal((await owned.controller.onSessionClose()).action, 'ignored');
+  assert.equal((await owned.controller.onSessionClose()).action, 'reconnected');
 });
 
 test('restoring the saved record uninstalls without another relaunch', async () => {
@@ -379,7 +404,10 @@ test('launch monitor is push-based and gives up after one restart', async () => 
   const source = launchMonitorSource();
   assert.match(source, /NSWorkspaceDidLaunchApplicationNotification/);
   assert.match(source, /NSWorkspaceDidTerminateApplicationNotification/);
-  assert.match(source, /runUntilDate/);
+  assert.match(source, /CFRunLoopRun/);
+  assert.match(source, /monitor-error/);
+  assert.doesNotMatch(source, /globalThis/);
+  assert.doesNotMatch(source, /runUntilDate/);
   assert.doesNotMatch(source, /delay\s*\(/);
   const ready = parseMonitorLine('{"type":"ready"}');
   const launch = parseMonitorLine('{"type":"launch","name":"Grok Bot","path":"/Applications/Grok Bot.app","pid":"15"}');
@@ -390,36 +418,45 @@ test('launch monitor is push-based and gives up after one restart', async () => 
   assert.equal(parseMonitorLine('not json'), null);
 
   let starts = 0;
-  let gaveUp = false;
+  let given = null;
   let exitHandler = null;
   const monitor = runLaunchMonitor({
-    start({ onExit }) {
+    start({ onEvent, onExit }) {
       starts += 1;
+      onEvent({ type: 'monitor-error', message: 'Can\'t find variable' });
       exitHandler = onExit;
       return { stop() {} };
     },
     onEvent() {},
-    onGiveUp() { gaveUp = true; },
+    onGiveUp(detail) { given = detail; },
   });
-  exitHandler(1);
+  exitHandler(1, { stderr: 'osascript error' });
   await new Promise(resolve => setImmediate(resolve));
-  exitHandler(1);
+  exitHandler(1, { stderr: 'osascript error' });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(starts, 2);
-  assert.equal(gaveUp, true);
+  assert.equal(given.code, 1);
+  assert.equal(given.message, 'Can\'t find variable');
+  assert.match(given.stderr, /osascript error/);
   monitor.stop();
 
   const child = new EventEmitter();
   child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
   child.stdin = { end() {} };
   child.kill = () => {};
   const seen = [];
+  let exitDetail = null;
   startLaunchMonitor({
     spawnImpl: () => child,
-    onEvent: event => seen.push(event.type),
+    onEvent: event => seen.push(event),
+    onExit: (_code, detail) => { exitDetail = detail; },
   });
+  child.stderr.emit('data', 'startup failed\n');
   child.stdout.emit('data', '{"type":"launch","name":"Grok Bot","path":"/Applications/Grok Bot.app","pid":4}\n');
-  assert.deepEqual(seen, ['launch']);
+  child.emit('exit', 1);
+  assert.equal(seen[0].type, 'launch');
+  assert.match(exitDetail.stderr, /startup failed/);
 });
 
 test('launch agent plist has no schedule and bootstrap conflict is one attempt', async () => {
@@ -695,6 +732,73 @@ test('opacity and original bytes survive a slider save', async () => {
   }
 });
 
+test('a painted window survives a later target failure and a navigation race', async () => {
+  assert.equal(evaluationError({ result: { value: { ok: true } } }), null);
+  const destroyed = evaluationError({ exceptionDetails: { exception: { description: 'Execution context was destroyed.' } } });
+  assert.equal(destroyed.navigationRace, true);
+  assert.equal(isNavigationRace('Session with given id not found'), true);
+  const partial = summarizeInject([{ ok: true, id: 'chat' }, { ok: false, id: 'blank', message: 'side target' }]);
+  assert.equal(partial.succeeded, 1);
+  assert.equal(partial.failures.length, 1);
+  await assert.rejects(() => Promise.resolve().then(() => summarizeInject([{ ok: false, message: 'TypeError: closest' }])), error => error.code === 'inject-failed' && /closest/.test(error.message));
+
+  let loads = 0;
+  const painted = await resolveTargetEvaluation({
+    evaluate: async () => ({ exceptionDetails: { text: 'TypeError: closest' } }),
+    presence: async () => true,
+    waitForLoad: async () => { loads += 1; return true; },
+  });
+  assert.equal(painted.partial, true);
+  assert.equal(loads, 0);
+
+  let checks = 0;
+  const raced = await resolveTargetEvaluation({
+    evaluate: async () => { throw Object.assign(new Error('CDP Runtime.evaluate 失败。'), { protocolMessage: 'Execution context was destroyed' }); },
+    presence: async () => {
+      checks += 1;
+      return checks > 1;
+    },
+    waitForLoad: async () => { loads += 1; return true; },
+  });
+  assert.equal(raced.recovered, true);
+  assert.equal(loads, 1);
+  assert.equal(checks, 2);
+});
+
+test('apply records the wallpaper before starting the watcher', async () => {
+  const order = [];
+  const ok = await applyWallpaper({
+    probe: async () => VERSION,
+    prepare: async () => ({ image: '/tmp/current.png', source: '/tmp/selected-wallpaper.png', data: 'data:image/png;base64,AA', sha256: 'abc' }),
+    relaunch: async () => { order.push('relaunch'); },
+    inject: async () => { order.push('inject'); return { ok: true, failures: [{ message: 'aux' }] }; },
+    writeLast: async record => { order.push('write'); assert.equal(record.opacity, 0.94); assert.equal(record.appearance, 'dark'); },
+    installAutostart: async () => { order.push('autostart'); return { ok: true }; },
+    ensureWatcher: async () => { order.push('watch'); return { ready: true, spawned: false }; },
+    nowIso: () => '2026-11-25T09:09:35.000Z',
+    debugPort: DEBUG_PORT,
+  }, { file: '/tmp/selected-wallpaper.png', opacity: 0.94, appearance: 'dark' });
+  assert.equal(ok.code, 0);
+  assert.deepEqual(order, ['inject', 'write', 'autostart', 'watch']);
+  assert.equal(ok.warnings.length, 1);
+
+  const failedOrder = [];
+  const failed = await applyWallpaper({
+    probe: async () => VERSION,
+    prepare: async () => ({ image: '/tmp/current.png', source: '/tmp/selected-wallpaper.png', data: 'data:image/png;base64,AA', sha256: 'abc' }),
+    relaunch: async () => { failedOrder.push('relaunch'); },
+    inject: async () => { failedOrder.push('inject'); const error = new Error('TypeError: closest'); error.code = 'inject-failed'; throw error; },
+    writeLast: async () => { failedOrder.push('write'); },
+    installAutostart: async () => { failedOrder.push('autostart'); return { ok: true }; },
+    ensureWatcher: async () => { failedOrder.push('watch'); return { ready: true, spawned: false }; },
+    nowIso: () => 't',
+    debugPort: DEBUG_PORT,
+  }, { file: '/tmp/selected-wallpaper.png', opacity: 0.94, appearance: 'dark' });
+  assert.equal(failed.code, 1);
+  assert.equal(failed.error, 'inject-failed');
+  assert.deepEqual(failedOrder, ['inject', 'autostart', 'watch']);
+});
+
 test('apply injects the requested opacity without relaunching a live debug session', async () => {
   const refused = await applyWallpaper({
     probe: async () => null,
@@ -961,7 +1065,7 @@ test('in-page overlay remounts after removal and saves opacity without the image
 
 test('helper source has no polling loop and no forced process signals', async () => {
   const source = await readFile(new URL('../scripts/grokbot-wallpaper.mjs', import.meta.url), 'utf8');
-  for (const banned of ['setInterval', 'for (;;)', 'StartInterval', 'StartCalendarInterval', 'WatchPaths', 'SIGKILL', 'SIGTERM', 'process.kill']) {
+  for (const banned of ['setInterval', 'for (;;)', 'StartInterval', 'StartCalendarInterval', 'WatchPaths', 'SIGKILL', 'SIGTERM', 'process.kill', 'globalThis']) {
     assert.equal(source.includes(banned), false, banned);
   }
 });
